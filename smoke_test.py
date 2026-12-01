@@ -2998,12 +2998,154 @@ def test_scraping_browser_solve_is_awaited(skips):
 
     # The fetch loop must CALL it, both after a navigation that the solve
     # interrupted and before judging a refusal-looking page.
-    src = inspect.getsource(engine._fetch_one_page)
-    ok &= check("_fetch_one_page waits for the remote solve",
+    # (_fetch_one_page is a thin guard; the fetch loop is _read_one_page.)
+    src = inspect.getsource(getattr(engine, "_read_one_page",
+                                    engine._fetch_one_page))
+    ok &= check("the fetch loop waits for the remote solve",
                 src.count("_await_managed_solve(") >= 2)
     ok &= check("the solve's own events feed the tracker",
                 "managed.on_detected" in inspect.getsource(engine._connect_remote)
                 and "managed.on_finished" in inspect.getsource(engine._connect_remote))
+    return ok
+
+
+def test_a_closed_browser_keeps_the_rows(skips):
+    group("A browser that closes mid-run keeps the rows gathered before it")
+    ok = True
+    try:
+        import playwright_scraper as engine
+    except ImportError as exc:
+        skips.append(f"playwright_scraper (closed browser): {exc}")
+        return ok
+    import types
+    import time as _time
+
+    # What Playwright raises once the browser is gone, by class name and text
+    # (measured 2026-11-27 by killing a local Chromium 1.5 s into a page: it
+    # came out of the challenge check's wait). It used to escape the run:
+    # exit 1, and every row already read was thrown away.
+    TargetClosedError = type("TargetClosedError", (engine.PWError,), {})
+    listing = html_of("LISTING_PK_CITY")
+
+    class _Page:
+        url = url_of("LISTING_PK_CITY")
+
+        def __init__(self):
+            self.navigations = 0
+
+        def goto(self, url, **kw):
+            self.navigations += 1
+            self.url = url
+            return types.SimpleNamespace(status=200)
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, *a, **kw):
+            return 0
+
+        def query_selector_all(self, *a, **kw):
+            return []
+
+        def screenshot(self, **kw):
+            pass
+
+    class _Session:
+        remote = False
+        pool = None
+
+        def __init__(self, *a, **kw):
+            self.page = _Page()
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    def run(dies_on_navigation, tmp):
+        def captcha_check(page, args, budget):
+            if page.navigations >= dies_on_navigation:
+                raise TargetClosedError("Page.wait_for_timeout: Target page, "
+                                        "context or browser has been closed")
+            return False
+
+        saved = {k: getattr(engine, k) for k in (
+            "_BrowserSession", "sync_playwright", "handle_captcha_if_present",
+            "_content_when_settled")}
+        real_sleep = _time.sleep
+        try:
+            engine._BrowserSession = _Session
+            engine.sync_playwright = lambda: contextlib.nullcontext(None)
+            engine.handle_captcha_if_present = captcha_check
+            engine._content_when_settled = lambda page, *a, **k: listing
+            _time.sleep = lambda s: None
+            argv = sys.argv
+            sys.argv = ["playwright_scraper.py", "--url",
+                        url_of("LISTING_PK_CITY"), "--pages", "3",
+                        "--delay", "0", "--retries", "2", "--retry-delay", "0",
+                        "--format", "json", "--out", os.path.join(tmp, "o")]
+            try:
+                args = engine.parse_args()
+            finally:
+                sys.argv = argv
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    return engine.scrape(args)
+                except Exception as e:  # noqa: BLE001 — what main did
+                    return "uncaught %s" % type(e).__name__
+        finally:
+            _time.sleep = real_sleep
+            for k, v in saved.items():
+                setattr(engine, k, v)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rc = run(1, tmp)
+        ok &= check(f"closed on page 1: exit 5, not a crash or a block (got "
+                    f"{rc!r})", rc == EXIT_FETCH_FAILED)
+        ok &= check("closed on page 1: nothing written",
+                    not os.path.exists(os.path.join(tmp, "o.json")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rc = run(2, tmp)
+        ok &= check(f"closed on page 2: exit 6, the run is partial (got "
+                    f"{rc!r})", rc == 6)
+        rows = []
+        if os.path.exists(os.path.join(tmp, "o.json")):
+            with open(os.path.join(tmp, "o.json"), encoding="utf-8") as f:
+                rows = json.load(f)
+        ok &= check(f"closed on page 2: page 1's rows are written "
+                    f"({len(rows)} row(s))",
+                    bool(rows) and all(r.get("page") == 1 for r in rows))
+        meta = {}
+        if os.path.exists(os.path.join(tmp, "o.meta.json")):
+            with open(os.path.join(tmp, "o.meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+        ok &= check("closed on page 2: the sidecar says partial, names page "
+                    "2 and the closed browser (got %r, %r, %r)"
+                    % (meta.get("status"), meta.get("pages_failed"),
+                       meta.get("stop_reason")),
+                    meta.get("status") == "partial"
+                    and meta.get("pages_failed") == [2]
+                    and meta.get("stop_reason") == "browser_closed")
+
+    gone = getattr(engine, "_browser_gone", None)
+    ok &= check("playwright_scraper classifies a closed browser",
+                gone is not None)
+    if gone is not None:
+        from playwright._impl._errors import TargetClosedError as Real
+        ok &= check("the real TargetClosedError reads as a closed browser",
+                    gone(Real()))
+        for text in ("Page.content: Unable to retrieve content because the "
+                     "page is navigating and changing the content.",
+                     "Execution context was destroyed, most likely because "
+                     "of a navigation.",
+                     "Page.goto: net::ERR_CONNECTION_CLOSED"):
+            ok &= check(f"a busy page is not a closed browser: {text[:40]!r}",
+                        not gone(engine.PWError(text)))
     return ok
 
 
@@ -3038,6 +3180,7 @@ def main() -> int:
     ok &= test_concurrency_machinery(skips)
     ok &= test_cloudflare_access_denied()
     ok &= test_scraping_browser_solve_is_awaited(skips)
+    ok &= test_a_closed_browser_keeps_the_rows(skips)
     ok &= test_audit_budget_delay_scope(skips)
     ok &= test_no_undefined_names()
     ok &= test_dockerfile_matches_its_entrypoint()

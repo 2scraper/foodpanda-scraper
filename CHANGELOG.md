@@ -15,6 +15,18 @@ or from a half-empty output file.
 
 ### Fixed
 
+* **A browser that closes mid-run no longer crashes the run or throws away
+  its rows.** Playwright raises `TargetClosedError` once the browser is gone
+  (a Scraping Browser session that closed, a local Chromium that died), and
+  it escaped the run from whichever page call came next: reproduced on
+  2026-11-30 by killing a local Chromium 1.5 s into page 1, exit 1. On a
+  later page the same traceback threw away every row already read. The page
+  is now a failed page with `stop_reason: browser_closed`. A page that is
+  only navigating is still retried as before.
+
+  > **Behaviour change:** such a run exits **6** (partial, the rows gathered
+  > before it written) or **5** (no row yet) instead of **1**.
+
 * **A Scraping Browser solve is no longer abandoned.** With
   `--cdp-endpoint`, the remote browser can be solving a challenge while the
   page still looks refused. The Playwright engine re-navigated about a

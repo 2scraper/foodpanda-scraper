@@ -712,6 +712,9 @@ def failure_stop_reason(outcome) -> str:
     cannot be reported as a block in one engine and a timeout in another.
     """
     if outcome.load_failed:
+        # A browser that closed under the fetch is not a slow page: say so.
+        if getattr(outcome, "state", None) == "browser_closed":
+            return "browser_closed"
         return "page_load_timeout"
     if getattr(outcome, "parser_failed", False):
         return "parser_found_nothing"
